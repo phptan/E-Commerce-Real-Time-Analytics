@@ -1,28 +1,34 @@
 # ============================================================
 # DATABRICKS NOTEBOOK - Real-time Analytics từ GCS
-# Dùng gcsfs + Python (tương thích Serverless & Classic)
-# KHÔNG cần Hadoop config, KHÔNG cần Service Account Key
+# Dùng gcsfs + OAuth Refresh Token (không bao giờ hết hạn)
+# Tương thích Serverless & Classic cluster
+#
+# HƯỚNG DẪN SỬ DỤNG:
+#   Chia file này thành 2 cell trong Databricks Notebook:
+#   - Cell 1: Dòng %pip install (bỏ comment, chạy 1 lần duy nhất)
+#   - Cell 2: Toàn bộ phần còn lại
 # ============================================================
 
-# Bước 1: Cài thư viện (chạy ô này trước, mất ~30 giây)
+# Bước 1: Cài thư viện (bỏ dấu # ở dòng dưới, chạy 1 lần, rồi comment lại)
 # %pip install gcsfs google-auth pandas pyarrow
 
 # ============================================================
-# Bước 2: Xác thực và đọc dữ liệu từ GCS
+# CẤU HÌNH XÁC THỰC - ĐIỀN THÔNG TIN CỦA BẠN VÀO ĐÂY
+# Lấy từ file: C:\Users\<tên>\AppData\Roaming\gcloud\application_default_credentials.json
+# ============================================================
+GCS_CLIENT_ID     = ""   # Giá trị "client_id" trong file ADC
+GCS_CLIENT_SECRET = ""   # Giá trị "client_secret" trong file ADC
+GCS_REFRESH_TOKEN = ""   # Giá trị "refresh_token" trong file ADC
+GCS_BUCKET        = ""   # Tên bucket GCS của bạn (VD: "22001635_hovaten_cloud")
 # ============================================================
 
-# --- CẤU HÌNH (không cần thay đổi) ---
-GCS_CLIENT_ID     = ""
-GCS_REFRESH_TOKEN = ""
-GCS_BUCKET        = ""
-# --------------------------------------
-
-import gcsfs
+import time
 import pandas as pd
+import gcsfs
 from google.oauth2.credentials import Credentials
-from pyspark.sql.functions import col, to_timestamp, window, sum as _sum, count
+from pyspark.sql.functions import col, window, sum as _sum, count
 
-# Tạo credentials từ Refresh Token (không hết hạn)
+# Tạo credentials từ Refresh Token
 credentials = Credentials(
     token=None,
     refresh_token=GCS_REFRESH_TOKEN,
@@ -34,63 +40,62 @@ credentials = Credentials(
 # Kết nối GCS
 fs = gcsfs.GCSFileSystem(token=credentials)
 
-# Liệt kê file parquet trong bucket
-parquet_files = fs.glob(f"{GCS_BUCKET}/*.parquet")
-print(f"✅ Kết nối GCS thành công! Tìm thấy {len(parquet_files)} file parquet.")
+# Kiểm tra kết nối lần đầu
+try:
+    parquet_files = fs.glob(f"{GCS_BUCKET}/*.parquet")
+    print(f"✅ Kết nối GCS thành công! Tìm thấy {len(parquet_files)} file parquet.")
+except Exception as e:
+    print(f"❌ Lỗi kết nối GCS: {e}")
+    raise
 
 # ============================================================
-# BRONZE LAYER: Đọc tất cả file parquet từ GCS vào Pandas
+# AUTO-REFRESH: Tự động cập nhật biểu đồ mỗi 30 giây
+# Nhấn "Stop" (nút vuông đỏ) để dừng vòng lặp.
 # ============================================================
-all_dfs = []
-for file_path in parquet_files:
-    with fs.open(file_path, "rb") as f:
-        all_dfs.append(pd.read_parquet(f))
+REFRESH_INTERVAL = 30  # giây
 
-bronze_pandas = pd.concat(all_dfs, ignore_index=True)
-print(f"📦 BRONZE: {len(bronze_pandas)} đơn hàng")
+while True:
+    # Đọc lại toàn bộ file mới nhất từ GCS
+    parquet_files = fs.glob(f"{GCS_BUCKET}/*.parquet")
 
-# Chuyển sang Spark DataFrame để dùng Medallion Architecture
-bronze_df = spark.createDataFrame(bronze_pandas)
+    all_dfs = []
+    for file_path in parquet_files:
+        with fs.open(file_path, "rb") as f:
+            all_dfs.append(pd.read_parquet(f))
 
-# ============================================================
-# SILVER LAYER: Làm sạch dữ liệu
-# ============================================================
-silver_df = (
-    bronze_df
-    .filter(col("amount") > 0)
-    .withColumn("order_timestamp", col("timestamp").cast("timestamp"))  # Tự nhận dạng mọi định dạng ISO
-    .drop("timestamp")
-    .dropna(subset=["order_id", "product_id", "order_timestamp"])
-)
-print(f"🥈 SILVER: {silver_df.count()} đơn hàng sau khi làm sạch")
+    bronze_pandas = pd.concat(all_dfs, ignore_index=True)
+    bronze_df     = spark.createDataFrame(bronze_pandas)
 
-# ============================================================
-# GOLD LAYER: Tổng hợp doanh thu theo từng phút
-# ============================================================
-gold_df = (
-    silver_df
-    .groupBy(window(col("order_timestamp"), "1 minute"))
-    .agg(
-        _sum("amount").alias("total_revenue"),
-        count("order_id").alias("total_orders")
+    # Silver
+    silver_df = (
+        bronze_df
+        .filter(col("amount") > 0)
+        .withColumn("order_timestamp", col("timestamp").cast("timestamp"))
+        .drop("timestamp")
+        .dropna(subset=["order_id", "product_id", "order_timestamp"])
     )
-    .select(
-        col("window.start").alias("window_start"),
-        col("window.end").alias("window_end"),
-        col("total_revenue"),
-        col("total_orders")
+
+    # Gold
+    gold_df = (
+        silver_df
+        .groupBy(window(col("order_timestamp"), "1 minute"))
+        .agg(_sum("amount").alias("total_revenue"), count("order_id").alias("total_orders"))
+        .select(
+            col("window.start").alias("window_start"),
+            col("window.end").alias("window_end"),
+            col("total_revenue"),
+            col("total_orders")
+        )
+        .orderBy("window_start")
     )
-    .orderBy("window_start")
-)
 
-total_rev = silver_df.agg(_sum("amount")).collect()[0][0]
-print(f"🥇 GOLD: {gold_df.count()} khoảng thời gian")
-print(f"💰 Tổng doanh thu: ${total_rev:,.2f} USD")
+    total_rev = silver_df.agg(_sum("amount")).collect()[0][0]
+    print(f"🔄 [{pd.Timestamp.now().strftime('%H:%M:%S')}] "
+          f"{len(parquet_files)} files | {silver_df.count()} đơn | ${total_rev:,.2f} USD")
 
-# ============================================================
-# VISUALIZATION: Hiển thị biểu đồ bằng display() của Databricks
-# Sau khi chạy: bấm (+) → Visualization → Bar Chart
-#   X axis: window_start
-#   Y axis: total_revenue
-# ============================================================
-display(gold_df)
+    # Hiển thị biểu đồ Real-time
+    # Sau khi chạy: bấm (+) → Visualization → Bar Chart
+    #   X axis: window_start
+    #   Y axis: total_revenue
+    display(gold_df)
+    time.sleep(REFRESH_INTERVAL)
